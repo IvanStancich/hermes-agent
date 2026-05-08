@@ -108,9 +108,61 @@ def test_format_packet_details_is_human_readable():
     assert "Subject: Phone Call between Ivan Stancich and Caller" in text
     assert "From: Cal.com <hello@cal.com>" in text
     assert "Target: lead candidate / cal" in text
-    assert "Why: unknown commercial-looking sender; proposal only" in text
+    assert "Why Hermes suggested it: unknown commercial-looking sender; proposal only" in text
     assert "Gate: high risk, proposal only" in text
     assert "Hash: d08d31c5af85…89de205b" in text
+
+
+def test_format_packet_details_includes_thread_context():
+    text = approvals.format_packet_details(
+        {
+            "packet": {
+                "packet_status": "proposal_only",
+                "proposed_action_type": "save_thread_to_client_data",
+                "payload_preview": {"subject": "Re: Vizualna posodobitev - Seventex"},
+            }
+        },
+        "ap-test",
+        "a" * 64,
+        thread_context={
+            "message_count": 21,
+            "messages": [
+                {
+                    "from": "Mitja <mitja@the7.si>",
+                    "date": "Thu, 16 Apr 2026 10:05:40 +0200",
+                    "excerpt": "Spletno stran bi želeli umakniti iz Shopifya. Pri preoblikovanju strani smo odprti za predloge.",
+                }
+            ],
+        },
+    )
+
+    assert "What the email/thread is about (21 messages):" in text
+    assert "Mitja <mitja@the7.si>" in text
+    assert "Spletno stran bi želeli umakniti iz Shopifya" in text
+
+
+
+def test_fetch_gmail_thread_context_redacts_obvious_secrets(monkeypatch):
+    calls = []
+
+    class FakeProc:
+        returncode = 0
+        stdout = '{"message_count":1,"messages":[{"excerpt":"Pass: [redacted] token: [redacted]"}],"thread_id":"t1"}'
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        code = cmd[2]
+        assert "redact_sensitive" in code
+        assert "[redacted]" in code
+        return FakeProc()
+
+    monkeypatch.setattr(approvals.subprocess, "run", fake_run)
+
+    result = approvals.fetch_gmail_thread_context("t1")
+
+    assert result["messages"][0]["excerpt"] == "Pass: [redacted] token: [redacted]"
+    assert calls[0][-3:] == ["t1", "3", "700"]
 
 
 

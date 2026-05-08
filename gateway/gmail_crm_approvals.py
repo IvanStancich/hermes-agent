@@ -345,6 +345,81 @@ def approval_details(packet_id: str) -> dict[str, Any]:
     return _run_aurelia_cli(["approvals", "details", "--packet-id", packet_id])
 
 
+def fetch_gmail_thread_context(thread_id: str, *, message_limit: int = 3, excerpt_chars: int = 700) -> dict[str, Any]:
+    """Read-only Gmail thread preview for approval context."""
+    if not thread_id:
+        return {}
+    repo = aurelia_repo_path()
+    python = aurelia_python_path()
+    code = r"""
+import json
+import re
+import sys
+from pathlib import Path
+repo = Path.cwd()
+tools = repo / 'tools'
+sys.path.insert(0, str(tools))
+from gmail_twenty_matcher import GmailReadOnlyClient
+thread_id = sys.argv[1]
+message_limit = int(sys.argv[2])
+excerpt_chars = int(sys.argv[3])
+
+def clean(value):
+    return re.sub(r'\s+', ' ', str(value or '')).strip()
+
+def redact_sensitive(value):
+    text = clean(value)
+    # Email bodies are untrusted content and may contain credentials. Keep context,
+    # but never forward obvious passwords/tokens into Telegram approval details.
+    patterns = [
+        r'(?i)\b(pass(?:word)?|geslo|pwd)\s*[:=]\s*[^\s,;)]{3,}',
+        r'(?i)\b(token|api[_ -]?key|secret)\s*[:=]\s*[^\s,;)]{6,}',
+        r'(?i)\b(verifikacij(?:a|ska)?\s*koda|verification\s*code|code)\s*[:=]\s*[^\s,;)]{3,}',
+    ]
+    for pattern in patterns:
+        text = re.sub(pattern, lambda m: f"{m.group(1)}: [redacted]", text)
+    return text
+
+def excerpt(message):
+    text = redact_sensitive(message.get('body') or message.get('snippet') or '')
+    if len(text) > excerpt_chars:
+        return text[:excerpt_chars].rstrip() + '…'
+    return text
+thread = GmailReadOnlyClient().get_thread(thread_id)
+messages = thread.get('messages') or []
+selected = messages[-message_limit:] if len(messages) > message_limit else messages
+print(json.dumps({
+    'thread_id': thread.get('id') or thread_id,
+    'message_count': len(messages),
+    'messages': [
+        {
+            'from': clean(m.get('from')),
+            'to': clean(m.get('to')),
+            'subject': clean(m.get('subject')),
+            'date': clean(m.get('date')),
+            'snippet': clean(m.get('snippet')),
+            'excerpt': excerpt(m),
+        }
+        for m in selected
+    ],
+}, sort_keys=True, separators=(',', ':'), ensure_ascii=True))
+"""
+    proc = subprocess.run(
+        [str(python), "-c", code, thread_id, str(message_limit), str(excerpt_chars)],
+        cwd=str(repo),
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=180,
+        check=False,
+    )
+    stdout = (proc.stdout or "").strip()
+    if proc.returncode != 0:
+        raise RuntimeError(f"Aurelia Gmail read-only thread preview failed: {proc.stderr.strip() or stdout[:500]}")
+    data = json.loads(stdout) if stdout else {}
+    return data if isinstance(data, dict) else {}
+
+
 def record_decision(packet_id: str, packet_hash: str, action: str) -> dict[str, Any]:
     decision = {"approve": "approved", "reject": "rejected"}.get(action)
     if decision is None:
@@ -401,7 +476,13 @@ def verify_packet_hash(packet_id: str, expected_hash: str) -> dict[str, Any]:
     return details
 
 
-def format_packet_details(details: dict[str, Any], packet_id: str, packet_hash: str) -> str:
+def format_packet_details(
+    details: dict[str, Any],
+    packet_id: str,
+    packet_hash: str,
+    *,
+    thread_context: dict[str, Any] | None = None,
+) -> str:
     """Human-readable Telegram details; keep IDs only as audit footer."""
     packet = details.get("packet") if isinstance(details.get("packet"), dict) else {}
     preview = packet.get("payload_preview") if isinstance(packet.get("payload_preview"), dict) else {}
@@ -440,9 +521,29 @@ def format_packet_details(details: dict[str, Any], packet_id: str, packet_hash: 
     if target_path:
         lines.append(f"Path: {target_path}")
     if reason:
-        lines.append(f"Why: {reason}")
+        lines.append(f"Why Hermes suggested it: {reason}")
     if risk or status:
         lines.append(f"Gate: {risk or 'unknown'} risk, {status or 'unknown status'}")
+
+    if thread_context:
+        messages = thread_context.get("messages") if isinstance(thread_context.get("messages"), list) else []
+        count = thread_context.get("message_count")
+        lines.extend(["", f"What the email/thread is about ({count or len(messages)} messages):"])
+        for idx, message in enumerate(messages[-3:], start=1):
+            if not isinstance(message, dict):
+                continue
+            from_value = str(message.get("from") or "").strip()
+            date_value = str(message.get("date") or "").strip()
+            excerpt = str(message.get("excerpt") or message.get("snippet") or "").strip()
+            header_bits = []
+            if from_value:
+                header_bits.append(from_value)
+            if date_value:
+                header_bits.append(date_value)
+            if header_bits:
+                lines.append(f"{idx}. {' — '.join(header_bits)}")
+            if excerpt:
+                lines.append(f"   {excerpt}")
 
     lines.extend([
         "",
@@ -609,7 +710,13 @@ async def handle_telegram_callback(query: Any, callback_data: str) -> dict[str, 
 
         if callback.action == "details":
             await query.answer(text="Details opened.")
-            detail_text = format_packet_details(details, callback.packet_id, callback.packet_hash)
+            packet = details.get("packet") if isinstance(details.get("packet"), dict) else {}
+            thread_context: dict[str, Any] = {}
+            try:
+                thread_context = fetch_gmail_thread_context(str(packet.get("gmail_thread_id") or ""), message_limit=3, excerpt_chars=650)
+            except Exception:
+                thread_context = {}
+            detail_text = format_packet_details(details, callback.packet_id, callback.packet_hash, thread_context=thread_context)
             try:
                 await query.message.reply_text(detail_text[:3900])
             except Exception:
