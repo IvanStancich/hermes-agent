@@ -602,14 +602,26 @@ def _target_chat_from_config(target: str | None = None) -> tuple[str, str | None
     from gateway.config import Platform, load_gateway_config
     from tools.send_message_tool import _parse_target_ref
 
+    target = target or os.getenv("AURELIA_GMAIL_CRM_TELEGRAM_TARGET")
     if target:
         platform_name, _, ref = target.partition(":")
         if platform_name.strip().lower() != "telegram":
             raise ValueError("Gmail CRM approval delivery only supports Telegram targets")
         if ref:
             chat_id, thread_id, is_explicit = _parse_target_ref("telegram", ref)
+            if not is_explicit:
+                try:
+                    from gateway.channel_directory import resolve_channel_name
+                    resolved = resolve_channel_name("telegram", ref)
+                except Exception:
+                    resolved = None
+                if resolved:
+                    chat_id, thread_id, is_explicit = _parse_target_ref("telegram", resolved)
             if not is_explicit or not chat_id:
-                raise ValueError("Telegram target must be explicit, e.g. telegram:<chat_id> or telegram:<chat_id>:<thread_id>")
+                raise ValueError(
+                    "Telegram target must be explicit or resolvable, e.g. "
+                    "telegram:<chat_id>:<thread_id> or telegram:STANCICH.AI HQ / topic 9"
+                )
             return str(chat_id), str(thread_id) if thread_id is not None else None
 
     config = load_gateway_config()

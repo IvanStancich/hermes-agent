@@ -128,6 +128,27 @@ def test_format_packet_details_is_quick_triage_view():
     assert "Prijave:" not in text
 
 
+def test_target_chat_resolves_human_friendly_telegram_topic(monkeypatch):
+    monkeypatch.delenv("AURELIA_GMAIL_CRM_TELEGRAM_TARGET", raising=False)
+    monkeypatch.setattr(approvals, "_target_chat_from_config", approvals._target_chat_from_config)
+
+    def fake_resolve(platform, ref):
+        assert platform == "telegram"
+        assert ref == "STANCICH.AI HQ / topic 9"
+        return "-1003755049725:9"
+
+    monkeypatch.setattr("gateway.channel_directory.resolve_channel_name", fake_resolve)
+
+    assert approvals._target_chat_from_config("telegram:STANCICH.AI HQ / topic 9") == ("-1003755049725", "9")
+
+
+def test_target_chat_uses_aurelia_env_default(monkeypatch):
+    monkeypatch.setenv("AURELIA_GMAIL_CRM_TELEGRAM_TARGET", "telegram:-1003755049725:9")
+
+    assert approvals._target_chat_from_config(None) == ("-1003755049725", "9")
+
+
+
 def test_fetch_gmail_thread_context_redacts_obvious_secrets(monkeypatch):
     calls = []
 
