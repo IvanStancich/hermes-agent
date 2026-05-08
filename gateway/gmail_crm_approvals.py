@@ -401,6 +401,58 @@ def verify_packet_hash(packet_id: str, expected_hash: str) -> dict[str, Any]:
     return details
 
 
+def format_packet_details(details: dict[str, Any], packet_id: str, packet_hash: str) -> str:
+    """Human-readable Telegram details; keep IDs only as audit footer."""
+    packet = details.get("packet") if isinstance(details.get("packet"), dict) else {}
+    preview = packet.get("payload_preview") if isinstance(packet.get("payload_preview"), dict) else {}
+    sender = packet.get("sender") if isinstance(packet.get("sender"), dict) else {}
+    target = packet.get("target_crm_object") if isinstance(packet.get("target_crm_object"), dict) else {}
+
+    action = str(packet.get("proposed_action_type") or "").replace("_", " ").strip() or "approval"
+    subject = str(preview.get("subject") or packet.get("subject") or "").strip()
+    sender_name = str(preview.get("sender_name") or sender.get("name") or "").strip()
+    sender_email = str(preview.get("sender_email") or sender.get("email") or "").strip()
+    sender_domain = str(preview.get("sender_domain") or sender.get("domain") or "").strip()
+    reason = str(packet.get("reason") or "").strip()
+    risk = str(packet.get("risk_level") or "").strip()
+    status = str(packet.get("packet_status") or "").replace("_", " ").strip()
+    target_path = str(packet.get("target_path") or "").strip()
+    target_type = str(target.get("type") or "").replace("_", " ").strip()
+    target_slug = str(target.get("suggested_slug") or "").strip()
+
+    lines = [f"Details: {action}"]
+    if subject:
+        lines.append(f"Subject: {subject}")
+    if sender_name or sender_email or sender_domain:
+        sender_bits = []
+        if sender_name:
+            sender_bits.append(sender_name)
+        if sender_email:
+            sender_bits.append(f"<{sender_email}>")
+        elif sender_domain:
+            sender_bits.append(f"({sender_domain})")
+        lines.append(f"From: {' '.join(sender_bits)}")
+    if target_type or target_slug:
+        target_text = target_type or "target"
+        if target_slug:
+            target_text += f" / {target_slug}"
+        lines.append(f"Target: {target_text}")
+    if target_path:
+        lines.append(f"Path: {target_path}")
+    if reason:
+        lines.append(f"Why: {reason}")
+    if risk or status:
+        lines.append(f"Gate: {risk or 'unknown'} risk, {status or 'unknown status'}")
+
+    lines.extend([
+        "",
+        "Audit:",
+        f"Packet: {packet_id}",
+        f"Hash: {packet_hash[:12]}…{packet_hash[-8:] if len(packet_hash) > 20 else packet_hash}",
+    ])
+    return "\n".join(lines)
+
+
 def compact_buttons(conn: sqlite3.Connection, buttons: list[dict[str, Any]]) -> tuple[list[list[Any]], ApprovalCallback]:
     from telegram import InlineKeyboardButton
 
@@ -556,14 +608,8 @@ async def handle_telegram_callback(query: Any, callback_data: str) -> dict[str, 
             return {"ok": True, "action": callback.action, "packet_id": callback.packet_id, "result": result}
 
         if callback.action == "details":
-            packet = details.get("packet") if isinstance(details.get("packet"), dict) else {}
-            subject = ""
-            preview = packet.get("payload_preview") if isinstance(packet.get("payload_preview"), dict) else {}
-            subject = str(preview.get("subject") or packet.get("subject") or "")
             await query.answer(text="Details opened.")
-            detail_text = f"Details for {callback.packet_id}\nHash: {callback.packet_hash}"
-            if subject:
-                detail_text += f"\nSubject: {subject}"
+            detail_text = format_packet_details(details, callback.packet_id, callback.packet_hash)
             try:
                 await query.message.reply_text(detail_text[:3900])
             except Exception:
