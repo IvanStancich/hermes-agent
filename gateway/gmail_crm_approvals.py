@@ -345,8 +345,8 @@ def approval_details(packet_id: str) -> dict[str, Any]:
     return _run_aurelia_cli(["approvals", "details", "--packet-id", packet_id])
 
 
-def fetch_gmail_thread_context(thread_id: str, *, message_limit: int = 3, excerpt_chars: int = 700) -> dict[str, Any]:
-    """Read-only Gmail thread preview for approval context."""
+def fetch_gmail_thread_context(thread_id: str, *, message_limit: int = 1, excerpt_chars: int = 900) -> dict[str, Any]:
+    """Read-only Gmail preview for approval context; default to latest email only."""
     if not thread_id:
         return {}
     repo = aurelia_repo_path()
@@ -528,8 +528,8 @@ def format_packet_details(
     if thread_context:
         messages = thread_context.get("messages") if isinstance(thread_context.get("messages"), list) else []
         count = thread_context.get("message_count")
-        lines.extend(["", f"What the email/thread is about ({count or len(messages)} messages):"])
-        for idx, message in enumerate(messages[-3:], start=1):
+        lines.extend(["", f"Latest email ({count or len(messages)} messages in thread):"])
+        for idx, message in enumerate(messages[-1:], start=1):
             if not isinstance(message, dict):
                 continue
             from_value = str(message.get("from") or "").strip()
@@ -713,7 +713,7 @@ async def handle_telegram_callback(query: Any, callback_data: str) -> dict[str, 
             packet = details.get("packet") if isinstance(details.get("packet"), dict) else {}
             thread_context: dict[str, Any] = {}
             try:
-                thread_context = fetch_gmail_thread_context(str(packet.get("gmail_thread_id") or ""), message_limit=3, excerpt_chars=650)
+                thread_context = fetch_gmail_thread_context(str(packet.get("gmail_thread_id") or ""), message_limit=1, excerpt_chars=900)
             except Exception:
                 thread_context = {}
             detail_text = format_packet_details(details, callback.packet_id, callback.packet_hash, thread_context=thread_context)

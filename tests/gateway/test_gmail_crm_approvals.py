@@ -113,7 +113,7 @@ def test_format_packet_details_is_human_readable():
     assert "Hash: d08d31c5af85…89de205b" in text
 
 
-def test_format_packet_details_includes_thread_context():
+def test_format_packet_details_includes_latest_email_only():
     text = approvals.format_packet_details(
         {
             "packet": {
@@ -128,17 +128,23 @@ def test_format_packet_details_includes_thread_context():
             "message_count": 21,
             "messages": [
                 {
+                    "from": "Ivan <ivan@stancich.ai>",
+                    "date": "Tue, 5 May 2026 09:19:56 +0200",
+                    "excerpt": "Older thread context that should not be shown.",
+                },
+                {
                     "from": "Mitja <mitja@the7.si>",
                     "date": "Thu, 16 Apr 2026 10:05:40 +0200",
                     "excerpt": "Spletno stran bi želeli umakniti iz Shopifya. Pri preoblikovanju strani smo odprti za predloge.",
-                }
+                },
             ],
         },
     )
 
-    assert "What the email/thread is about (21 messages):" in text
+    assert "Latest email (21 messages in thread):" in text
     assert "Mitja <mitja@the7.si>" in text
     assert "Spletno stran bi želeli umakniti iz Shopifya" in text
+    assert "Older thread context" not in text
 
 
 
@@ -162,7 +168,7 @@ def test_fetch_gmail_thread_context_redacts_obvious_secrets(monkeypatch):
     result = approvals.fetch_gmail_thread_context("t1")
 
     assert result["messages"][0]["excerpt"] == "Pass: [redacted] token: [redacted]"
-    assert calls[0][-3:] == ["t1", "3", "700"]
+    assert calls[0][-3:] == ["t1", "1", "900"]
 
 
 
