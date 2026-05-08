@@ -82,44 +82,19 @@ def test_delivered_card_idempotency_uses_packet_id_and_hash(tmp_path, monkeypatc
     assert not approvals.delivered_card_exists(conn, "ap-t1-draft_reply-b55f55f0", "b" * 64)
 
 
-def test_format_packet_details_is_human_readable():
-    text = approvals.format_packet_details(
-        {
-            "packet": {
-                "packet_status": "proposal_only",
-                "proposed_action_type": "create_lead_candidate",
-                "risk_level": "high",
-                "reason": "unknown commercial-looking sender; proposal only",
-                "target_path": "SecondBrain/client-data/leads/cal/emails/",
-                "payload_preview": {
-                    "subject": "Phone Call between Ivan Stancich and Caller",
-                    "sender_name": "Cal.com",
-                    "sender_email": "hello@cal.com",
-                    "sender_domain": "cal.com",
-                },
-                "target_crm_object": {"type": "lead_candidate", "suggested_slug": "cal"},
-            }
-        },
-        "ap-19e0355f4a56f648-create_lead_candidate-1091b7e1",
-        "d08d31c5af85f328933af194144025829bb4ac8d7e8992a6cc7aeefc89de205b",
-    )
-
-    assert "Details: create lead candidate" in text
-    assert "Subject: Phone Call between Ivan Stancich and Caller" in text
-    assert "From: Cal.com <hello@cal.com>" in text
-    assert "Target: lead candidate / cal" in text
-    assert "Why Hermes suggested it: unknown commercial-looking sender; proposal only" in text
-    assert "Gate: high risk, proposal only" in text
-    assert "Hash: d08d31c5af85…89de205b" in text
-
-
-def test_format_packet_details_includes_latest_email_only():
+def test_format_packet_details_is_quick_triage_view():
     text = approvals.format_packet_details(
         {
             "packet": {
                 "packet_status": "proposal_only",
                 "proposed_action_type": "save_thread_to_client_data",
-                "payload_preview": {"subject": "Re: Vizualna posodobitev - Seventex"},
+                "risk_level": "high",
+                "payload_preview": {
+                    "subject": "Re: Vizualna posodobitev - Seventex",
+                    "sender_email": "mitja@the7.si",
+                },
+                "sender": {"name": "Mitja Studencnik // The 7", "email": "mitja@the7.si"},
+                "target_crm_object": {"type": "client_data", "slug": "seventex"},
             }
         },
         "ap-test",
@@ -129,23 +104,28 @@ def test_format_packet_details_includes_latest_email_only():
             "messages": [
                 {
                     "from": "Ivan <ivan@stancich.ai>",
-                    "date": "Tue, 5 May 2026 09:19:56 +0200",
                     "excerpt": "Older thread context that should not be shown.",
                 },
                 {
                     "from": "Mitja <mitja@the7.si>",
-                    "date": "Thu, 16 Apr 2026 10:05:40 +0200",
-                    "excerpt": "Spletno stran bi želeli umakniti iz Shopifya. Pri preoblikovanju strani smo odprti za predloge.",
+                    "subject": "Re: Vizualna posodobitev - Seventex",
+                    "excerpt": "Pozdravljeni, hvala za urejene popravke. Zamenjati moramo samo še e-poštne naslove v nogi in v kontaktih, naj bo samo info@seventex.si. DNS nastavitve - se vam bo javil prijatelj.",
                 },
             ],
         },
     )
 
-    assert "Latest email (21 messages in thread):" in text
-    assert "Mitja <mitja@the7.si>" in text
-    assert "Spletno stran bi želeli umakniti iz Shopifya" in text
+    assert "From: Mitja Studencnik // The 7 <mitja@the7.si>" in text
+    assert "Subject: Re: Vizualna posodobitev - Seventex" in text
+    assert "About: Pozdravljeni, hvala za urejene popravke" in text
+    assert "Urgency: Medium" in text
+    assert "Suggested action: Save this email to seventex client data." in text
     assert "Older thread context" not in text
-
+    assert "Packet:" not in text
+    assert "Hash:" not in text
+    assert "Path:" not in text
+    assert "Gate:" not in text
+    assert "Prijave:" not in text
 
 
 def test_fetch_gmail_thread_context_redacts_obvious_secrets(monkeypatch):

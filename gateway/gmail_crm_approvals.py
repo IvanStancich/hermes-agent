@@ -12,6 +12,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import secrets
 import sqlite3
 import subprocess
@@ -476,6 +477,67 @@ def verify_packet_hash(packet_id: str, expected_hash: str) -> dict[str, Any]:
     return details
 
 
+def _strip_email_noise(text: str) -> str:
+    value = str(text or "")
+    value = re.sub(r"<mailto:[^>]+>", "", value, flags=re.IGNORECASE)
+    value = re.sub(r"https?://\S+", "", value)
+    value = re.sub(r"\bOn .+ wrote:\s*.*", "", value, flags=re.IGNORECASE | re.DOTALL)
+    value = re.sub(r"\n?>\s?.*", "", value, flags=re.DOTALL)
+    value = re.sub(r"\b(Prijave|Logins?|Accounts?)\s*[:：].*", "", value, flags=re.IGNORECASE | re.DOTALL)
+    value = re.sub(r"\b(Lep pozdrav|Best regards|Kind regards|Sent from my iPhone)\b.*", "", value, flags=re.IGNORECASE | re.DOTALL)
+    value = re.sub(r"\s+", " ", value).strip()
+    return value
+
+
+def _shorten(text: str, limit: int = 420) -> str:
+    value = _strip_email_noise(text)
+    if len(value) <= limit:
+        return value
+    cut = value[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return f"{cut}…"
+
+
+def _latest_message(thread_context: dict[str, Any] | None) -> dict[str, Any]:
+    if not thread_context:
+        return {}
+    messages = thread_context.get("messages") if isinstance(thread_context.get("messages"), list) else []
+    for message in reversed(messages):
+        if isinstance(message, dict):
+            return message
+    return {}
+
+
+def _urgency_for_email(packet: dict[str, Any], latest: dict[str, Any]) -> str:
+    text = " ".join(
+        str(latest.get(key) or "") for key in ("subject", "snippet", "excerpt")
+    ).lower()
+    high_terms = ("urgent", "asap", "nujno", "takoj", "danes", "deadline", "rok", "blocked", "blokira")
+    medium_terms = (
+        "prosim", "please", "potreb", "potrd", "confirm", "dns", "code", "koda",
+        "verification", "verifik", "login", "račun", "account", "sprememb", "poprav",
+    )
+    if any(term in text for term in high_terms):
+        return "High — asks for quick action or mentions a deadline/blocker."
+    if any(term in text for term in medium_terms):
+        return "Medium — contains an actionable request, but no explicit emergency."
+    risk = str(packet.get("risk_level") or "").lower()
+    if risk == "high":
+        return "Medium — needs your approval before any client-data action."
+    return "Low — informational or routine."
+
+
+def _suggested_action_label(packet: dict[str, Any], target: dict[str, Any]) -> str:
+    action = str(packet.get("proposed_action_type") or "").replace("_", " ").strip()
+    target_slug = str(target.get("slug") or target.get("suggested_slug") or "").strip()
+    target_type = str(target.get("type") or "").replace("_", " ").strip()
+    if action == "save thread to client data" and target_slug:
+        return f"Save this email to {target_slug} client data."
+    if action:
+        suffix = f" for {target_slug or target_type}" if (target_slug or target_type) else ""
+        return f"{action.capitalize()}{suffix}."
+    return "Review this approval request."
+
+
 def format_packet_details(
     details: dict[str, Any],
     packet_id: str,
@@ -483,74 +545,36 @@ def format_packet_details(
     *,
     thread_context: dict[str, Any] | None = None,
 ) -> str:
-    """Human-readable Telegram details; keep IDs only as audit footer."""
+    """Ivan-facing Telegram details: who, about, urgency, action."""
     packet = details.get("packet") if isinstance(details.get("packet"), dict) else {}
     preview = packet.get("payload_preview") if isinstance(packet.get("payload_preview"), dict) else {}
     sender = packet.get("sender") if isinstance(packet.get("sender"), dict) else {}
     target = packet.get("target_crm_object") if isinstance(packet.get("target_crm_object"), dict) else {}
+    latest = _latest_message(thread_context)
 
-    action = str(packet.get("proposed_action_type") or "").replace("_", " ").strip() or "approval"
-    subject = str(preview.get("subject") or packet.get("subject") or "").strip()
-    sender_name = str(preview.get("sender_name") or sender.get("name") or "").strip()
+    subject = str(preview.get("subject") or latest.get("subject") or packet.get("subject") or "").strip()
+    sender_name = str(preview.get("sender_name") or sender.get("name") or latest.get("from") or "").strip()
     sender_email = str(preview.get("sender_email") or sender.get("email") or "").strip()
-    sender_domain = str(preview.get("sender_domain") or sender.get("domain") or "").strip()
-    reason = str(packet.get("reason") or "").strip()
-    risk = str(packet.get("risk_level") or "").strip()
-    status = str(packet.get("packet_status") or "").replace("_", " ").strip()
-    target_path = str(packet.get("target_path") or "").strip()
-    target_type = str(target.get("type") or "").replace("_", " ").strip()
-    target_slug = str(target.get("suggested_slug") or "").strip()
+    raw_about = str(latest.get("excerpt") or latest.get("snippet") or "").strip()
+    about = _shorten(raw_about, 420)
+    urgency = _urgency_for_email(packet, latest)
+    suggested_action = _suggested_action_label(packet, target)
 
-    lines = [f"Details: {action}"]
+    lines = []
+    if sender_name and sender_email and sender_email not in sender_name:
+        lines.append(f"From: {sender_name} <{sender_email}>")
+    elif sender_name:
+        lines.append(f"From: {sender_name}")
+    elif sender_email:
+        lines.append(f"From: {sender_email}")
     if subject:
         lines.append(f"Subject: {subject}")
-    if sender_name or sender_email or sender_domain:
-        sender_bits = []
-        if sender_name:
-            sender_bits.append(sender_name)
-        if sender_email:
-            sender_bits.append(f"<{sender_email}>")
-        elif sender_domain:
-            sender_bits.append(f"({sender_domain})")
-        lines.append(f"From: {' '.join(sender_bits)}")
-    if target_type or target_slug:
-        target_text = target_type or "target"
-        if target_slug:
-            target_text += f" / {target_slug}"
-        lines.append(f"Target: {target_text}")
-    if target_path:
-        lines.append(f"Path: {target_path}")
-    if reason:
-        lines.append(f"Why Hermes suggested it: {reason}")
-    if risk or status:
-        lines.append(f"Gate: {risk or 'unknown'} risk, {status or 'unknown status'}")
-
-    if thread_context:
-        messages = thread_context.get("messages") if isinstance(thread_context.get("messages"), list) else []
-        count = thread_context.get("message_count")
-        lines.extend(["", f"Latest email ({count or len(messages)} messages in thread):"])
-        for idx, message in enumerate(messages[-1:], start=1):
-            if not isinstance(message, dict):
-                continue
-            from_value = str(message.get("from") or "").strip()
-            date_value = str(message.get("date") or "").strip()
-            excerpt = str(message.get("excerpt") or message.get("snippet") or "").strip()
-            header_bits = []
-            if from_value:
-                header_bits.append(from_value)
-            if date_value:
-                header_bits.append(date_value)
-            if header_bits:
-                lines.append(f"{idx}. {' — '.join(header_bits)}")
-            if excerpt:
-                lines.append(f"   {excerpt}")
-
-    lines.extend([
-        "",
-        "Audit:",
-        f"Packet: {packet_id}",
-        f"Hash: {packet_hash[:12]}…{packet_hash[-8:] if len(packet_hash) > 20 else packet_hash}",
-    ])
+    if about:
+        lines.append(f"About: {about}")
+    else:
+        lines.append("About: No readable email preview available.")
+    lines.append(f"Urgency: {urgency}")
+    lines.append(f"Suggested action: {suggested_action}")
     return "\n".join(lines)
 
 
