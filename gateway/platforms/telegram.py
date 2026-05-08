@@ -314,6 +314,7 @@ class TelegramAdapter(BasePlatformAdapter):
         chat_type: Optional[str] = None,
         thread_id: Optional[str] = None,
         user_name: Optional[str] = None,
+        fail_closed_no_allowlist: bool = False,
     ) -> bool:
         """Return whether a Telegram inline-button caller may perform gated actions."""
         normalized_user_id = str(user_id or "").strip()
@@ -350,7 +351,7 @@ class TelegramAdapter(BasePlatformAdapter):
 
         allowed_csv = os.getenv("TELEGRAM_ALLOWED_USERS", "").strip()
         if not allowed_csv:
-            return True
+            return not fail_closed_no_allowlist
         allowed_ids = {uid.strip() for uid in allowed_csv.split(",") if uid.strip()}
         return "*" in allowed_ids or normalized_user_id in allowed_ids
 
@@ -1930,6 +1931,30 @@ class TelegramAdapter(BasePlatformAdapter):
             chat_id = str(query.message.chat_id) if query.message else None
             if chat_id:
                 await self._handle_model_picker_callback(query, data, chat_id)
+            return
+
+        # --- Aurelia Gmail CRM approval callbacks (Hermes-owned; no Aurelia poller) ---
+        if data.startswith("gc:") or '"kind":"gmail_crm_approval"' in data or '"kind": "gmail_crm_approval"' in data:
+            caller_id = str(getattr(query.from_user, "id", ""))
+            if not self._is_callback_user_authorized(
+                caller_id,
+                chat_id=query_chat_id,
+                chat_type=str(query_chat_type) if query_chat_type is not None else None,
+                thread_id=str(query_thread_id) if query_thread_id is not None else None,
+                user_name=query_user_name,
+                fail_closed_no_allowlist=True,
+            ):
+                await query.answer(text="⛔ You are not authorized to approve Gmail CRM packets.")
+                return
+            try:
+                from gateway.gmail_crm_approvals import handle_telegram_callback
+                await handle_telegram_callback(query, data)
+            except Exception as exc:
+                logger.error("[%s] Gmail CRM approval callback failed: %s", self.name, exc, exc_info=True)
+                try:
+                    await query.answer(text="Gmail CRM approval failed; no decision recorded.")
+                except Exception:
+                    pass
             return
 
         # --- Exec approval callbacks (ea:choice:id) ---

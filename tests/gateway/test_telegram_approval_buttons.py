@@ -441,3 +441,64 @@ class TestTelegramApprovalCallback:
         query.answer.assert_called_once()
         query.edit_message_text.assert_called_once()
         assert (tmp_path / ".update_response").read_text() == "n"
+
+
+
+class TestTelegramGmailCrmCallback:
+    @pytest.mark.asyncio
+    async def test_gmail_crm_callback_fails_closed_without_runner_or_allowlist(self, monkeypatch):
+        for name in (
+            "TELEGRAM_ALLOWED_USERS",
+            "TELEGRAM_GROUP_ALLOWED_USERS",
+            "TELEGRAM_GROUP_ALLOWED_CHATS",
+            "GATEWAY_ALLOWED_USERS",
+            "TELEGRAM_ALLOW_ALL_USERS",
+            "GATEWAY_ALLOW_ALL_USERS",
+        ):
+            monkeypatch.delenv(name, raising=False)
+        adapter = _make_adapter()
+
+        query = AsyncMock()
+        query.data = 'gc:test-token'
+        query.message = MagicMock()
+        query.message.chat_id = 12345
+        query.message.chat.type = "private"
+        query.message.message_thread_id = None
+        query.from_user = MagicMock()
+        query.from_user.id = 8437813605
+        query.from_user.first_name = "Ivan"
+        query.answer = AsyncMock()
+        update = MagicMock()
+        update.callback_query = query
+
+        with patch("gateway.gmail_crm_approvals.handle_telegram_callback", new_callable=AsyncMock) as handler:
+            await adapter._handle_callback_query(update, MagicMock())
+
+        handler.assert_not_called()
+        query.answer.assert_called_once()
+        assert "not authorized" in query.answer.call_args.kwargs["text"]
+
+    @pytest.mark.asyncio
+    async def test_gmail_crm_callback_uses_runner_auth_before_handler(self):
+        adapter = _make_adapter()
+        runner = _AuthRunner(authorized=True)
+        adapter.set_message_handler(runner._handle_message)
+
+        query = AsyncMock()
+        query.data = 'gc:test-token'
+        query.message = MagicMock()
+        query.message.chat_id = 12345
+        query.message.chat.type = "private"
+        query.message.message_thread_id = None
+        query.from_user = MagicMock()
+        query.from_user.id = 8437813605
+        query.from_user.first_name = "Ivan"
+        update = MagicMock()
+        update.callback_query = query
+
+        with patch("gateway.gmail_crm_approvals.handle_telegram_callback", new_callable=AsyncMock) as handler:
+            await adapter._handle_callback_query(update, MagicMock())
+
+        handler.assert_awaited_once_with(query, "gc:test-token")
+        assert runner.last_source.user_id == "8437813605"
+

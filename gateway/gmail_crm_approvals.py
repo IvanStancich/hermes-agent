@@ -1,0 +1,605 @@
+"""Hermes-owned Telegram delivery and callback handling for Aurelia Gmail CRM approvals.
+
+This module intentionally lives in Hermes, not Aurelia. It sends Aurelia's
+approval_summaries through Hermes' Telegram bot and records button decisions by
+calling Aurelia's existing SQLite-backed approval CLI. It does not poll Telegram,
+schedule cron, create Gmail drafts/sends, write the vault, or mutate Twenty.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import secrets
+import sqlite3
+import subprocess
+from dataclasses import dataclass
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from typing import Any
+
+from hermes_constants import get_hermes_home
+
+try:
+    from hermes_cli.env_loader import load_hermes_dotenv
+    load_hermes_dotenv(hermes_home=get_hermes_home())
+except Exception:
+    # Gateway startup already loads env in normal operation. This best-effort
+    # load makes the manual `python -m gateway.gmail_crm_approvals ...` path work.
+    pass
+
+KIND = "gmail_crm_approval"
+CALLBACK_PREFIX = "gc:"
+VALID_ACTIONS = {"approve", "reject", "edit", "details"}
+DECISION_FLAGS = {"approve": "--approve", "reject": "--reject"}
+CALLBACK_TTL = timedelta(days=int(os.getenv("AURELIA_GMAIL_CRM_CALLBACK_TTL_DAYS", "7")))
+DEFAULT_AURELIA_REPO = Path("/Users/ivanstancich/Desktop/Aurelia")
+DEFAULT_HERMES_PYTHON = Path("/Users/ivanstancich/.hermes/hermes-agent/venv/bin/python3")
+
+
+@dataclass(frozen=True)
+class ApprovalCallback:
+    action: str
+    packet_id: str
+    packet_hash: str
+    raw_callback_data: str
+
+
+def callback_db_path() -> Path:
+    return get_hermes_home() / "gmail_crm_approval_callbacks.sqlite3"
+
+
+def aurelia_repo_path() -> Path:
+    return Path(os.getenv("AURELIA_GMAIL_CRM_REPO", str(DEFAULT_AURELIA_REPO))).expanduser()
+
+
+def aurelia_python_path() -> Path:
+    return Path(os.getenv("AURELIA_GMAIL_CRM_PYTHON", str(DEFAULT_HERMES_PYTHON))).expanduser()
+
+
+def connect(path: Path | None = None) -> sqlite3.Connection:
+    db_path = path or callback_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    init_db(conn)
+    return conn
+
+
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS callback_tokens (
+            token TEXT PRIMARY KEY,
+            action TEXT NOT NULL,
+            packet_id TEXT NOT NULL,
+            packet_hash TEXT NOT NULL,
+            raw_callback_data TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at TEXT NOT NULL,
+            resolved_at TEXT,
+            telegram_chat_id TEXT,
+            telegram_message_id TEXT
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS delivered_cards (
+            packet_id TEXT NOT NULL,
+            packet_hash TEXT NOT NULL,
+            telegram_chat_id TEXT,
+            telegram_message_id TEXT,
+            delivered_at TEXT NOT NULL,
+            PRIMARY KEY (packet_id, packet_hash)
+        )
+        """
+    )
+    conn.commit()
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def parse_callback_data(callback_data: str) -> ApprovalCallback | None:
+    try:
+        data = json.loads(callback_data)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or data.get("kind") != KIND:
+        return None
+    action = str(data.get("action") or "").strip().lower()
+    packet_id = str(data.get("packet_id") or "").strip()
+    packet_hash = str(data.get("packet_hash") or "").strip()
+    if action not in VALID_ACTIONS or not packet_id or not packet_hash:
+        return None
+    return ApprovalCallback(
+        action=action,
+        packet_id=packet_id,
+        packet_hash=packet_hash,
+        raw_callback_data=json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True),
+    )
+
+
+def create_callback_token(conn: sqlite3.Connection, callback_data: str) -> str:
+    parsed = parse_callback_data(callback_data)
+    if parsed is None:
+        raise ValueError("approval button callback_data is not a valid Gmail CRM approval payload")
+    for _ in range(10):
+        token = secrets.token_urlsafe(12)
+        try:
+            conn.execute(
+                """
+                INSERT INTO callback_tokens (
+                    token, action, packet_id, packet_hash, raw_callback_data, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (token, parsed.action, parsed.packet_id, parsed.packet_hash, parsed.raw_callback_data, now_iso()),
+            )
+            conn.commit()
+            return f"{CALLBACK_PREFIX}{token}"
+        except sqlite3.IntegrityError:
+            continue
+    raise RuntimeError("failed to allocate unique Gmail CRM callback token")
+
+
+def resolve_callback(
+    conn: sqlite3.Connection,
+    callback_data: str,
+    *,
+    chat_id: str | None = None,
+    message_id: str | None = None,
+) -> ApprovalCallback | None:
+    if callback_data.startswith(CALLBACK_PREFIX):
+        token = callback_data[len(CALLBACK_PREFIX) :]
+        row = conn.execute(
+            """
+            SELECT action, packet_id, packet_hash, raw_callback_data, created_at, telegram_chat_id, telegram_message_id
+            FROM callback_tokens
+            WHERE token = ? AND status = 'active'
+            """,
+            (token,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            created_at = datetime.fromisoformat(str(row["created_at"]))
+        except ValueError:
+            return None
+        if datetime.now(timezone.utc) - created_at > CALLBACK_TTL:
+            return None
+        stored_chat_id = str(row["telegram_chat_id"] or "")
+        stored_message_id = str(row["telegram_message_id"] or "")
+        if stored_chat_id and chat_id is not None and stored_chat_id != str(chat_id):
+            return None
+        if stored_message_id and message_id is not None and stored_message_id != str(message_id):
+            return None
+        return ApprovalCallback(
+            action=str(row["action"]),
+            packet_id=str(row["packet_id"]),
+            packet_hash=str(row["packet_hash"]),
+            raw_callback_data=str(row["raw_callback_data"]),
+        )
+    return parse_callback_data(callback_data)
+
+
+def mark_callback_resolved(conn: sqlite3.Connection, callback_data: str, *, chat_id: str | None = None, message_id: str | None = None) -> None:
+    if not callback_data.startswith(CALLBACK_PREFIX):
+        return
+    token = callback_data[len(CALLBACK_PREFIX) :]
+    conn.execute(
+        """
+        UPDATE callback_tokens
+        SET status = 'resolved', resolved_at = ?, telegram_chat_id = COALESCE(?, telegram_chat_id), telegram_message_id = COALESCE(?, telegram_message_id)
+        WHERE token = ?
+        """,
+        (now_iso(), chat_id, message_id, token),
+    )
+    conn.commit()
+
+
+def claim_card_tokens(conn: sqlite3.Connection, callback_data: str, packet_id: str, packet_hash: str) -> bool:
+    """Atomically claim every button on a card before an external decision write."""
+    if not callback_data.startswith(CALLBACK_PREFIX):
+        return True
+    token = callback_data[len(CALLBACK_PREFIX) :]
+    cur = conn.execute(
+        """
+        UPDATE callback_tokens
+        SET status = 'resolving', resolved_at = ?
+        WHERE packet_id = ?
+          AND packet_hash = ?
+          AND status = 'active'
+          AND EXISTS (
+              SELECT 1 FROM callback_tokens clicked
+              WHERE clicked.token = ? AND clicked.status = 'active'
+          )
+        """,
+        (now_iso(), packet_id, packet_hash, token),
+    )
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def release_card_tokens(conn: sqlite3.Connection, packet_id: str, packet_hash: str) -> None:
+    conn.execute(
+        "UPDATE callback_tokens SET status = 'active', resolved_at = NULL WHERE packet_id = ? AND packet_hash = ? AND status = 'resolving'",
+        (packet_id, packet_hash),
+    )
+    conn.commit()
+
+
+def mark_card_resolved(conn: sqlite3.Connection, packet_id: str, packet_hash: str, *, chat_id: str | None = None, message_id: str | None = None) -> None:
+    """Resolve all active sibling buttons for a card after approve/reject."""
+    conn.execute(
+        """
+        UPDATE callback_tokens
+        SET status = 'resolved', resolved_at = ?, telegram_chat_id = COALESCE(?, telegram_chat_id), telegram_message_id = COALESCE(?, telegram_message_id)
+        WHERE packet_id = ? AND packet_hash = ? AND status IN ('active', 'resolving')
+        """,
+        (now_iso(), chat_id, message_id, packet_id, packet_hash),
+    )
+    conn.commit()
+
+
+def bind_card_tokens(conn: sqlite3.Connection, packet_id: str, packet_hash: str, chat_id: str, message_id: str) -> None:
+    conn.execute(
+        """
+        UPDATE callback_tokens
+        SET telegram_chat_id = ?, telegram_message_id = ?
+        WHERE packet_id = ? AND packet_hash = ? AND status = 'active'
+        """,
+        (str(chat_id), str(message_id), packet_id, packet_hash),
+    )
+    conn.commit()
+
+
+def delivered_card_exists(conn: sqlite3.Connection, packet_id: str, packet_hash: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM delivered_cards WHERE packet_id = ? AND packet_hash = ?",
+        (packet_id, packet_hash),
+    ).fetchone()
+    return row is not None
+
+
+def record_delivered_card(conn: sqlite3.Connection, packet_id: str, packet_hash: str, chat_id: str, message_id: str) -> None:
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO delivered_cards (packet_id, packet_hash, telegram_chat_id, telegram_message_id, delivered_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (packet_id, packet_hash, chat_id, message_id, now_iso()),
+    )
+    conn.commit()
+
+
+def _run_aurelia_cli(args: list[str], *, timeout: int = 180) -> dict[str, Any]:
+    repo = aurelia_repo_path()
+    python = aurelia_python_path()
+    cmd = [str(python), "tools/gmail_crm_orchestrator.py", *args]
+    proc = subprocess.run(
+        cmd,
+        cwd=str(repo),
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+        check=False,
+    )
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    try:
+        data = json.loads(stdout) if stdout else {}
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Aurelia CLI returned non-JSON output (exit {proc.returncode}): {stdout[:500]}") from exc
+    if proc.returncode != 0:
+        reason = data.get("reason") if isinstance(data, dict) else None
+        raise RuntimeError(f"Aurelia CLI failed: {' '.join(args)} exit={proc.returncode} reason={reason or stderr or stdout[:500]}")
+    if not isinstance(data, dict):
+        raise RuntimeError("Aurelia CLI returned JSON that is not an object")
+    return data
+
+
+def run_propose_tick() -> dict[str, Any]:
+    return _run_aurelia_cli(["tick", "--mode", "propose"], timeout=300)
+
+
+def pending_approval_summaries() -> list[dict[str, Any]]:
+    """Render cards for already-pending packets when propose has no new cards."""
+    repo = aurelia_repo_path()
+    python = aurelia_python_path()
+    code = r"""
+import json
+import sys
+from pathlib import Path
+repo = Path.cwd()
+tools = repo / 'tools'
+sys.path.insert(0, str(tools))
+import gmail_crm_orchestrator as orch
+conn = orch._default_conn()
+pending = orch.approvals_pending(conn).get('pending') or []
+packet_ids = [str(item.get('packet_id') or '') for item in pending if item.get('packet_id')]
+print(json.dumps({'approval_summaries': orch.approval_summaries_for_packets(conn, packet_ids)}, sort_keys=True, separators=(',', ':'), ensure_ascii=True, default=str))
+"""
+    proc = subprocess.run(
+        [str(python), "-c", code],
+        cwd=str(repo),
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=180,
+        check=False,
+    )
+    stdout = (proc.stdout or "").strip()
+    if proc.returncode != 0:
+        raise RuntimeError(f"Aurelia pending summary fallback failed: {proc.stderr.strip() or stdout[:500]}")
+    data = json.loads(stdout) if stdout else {}
+    summaries = data.get("approval_summaries") if isinstance(data, dict) else None
+    return summaries if isinstance(summaries, list) else []
+
+
+def approval_details(packet_id: str) -> dict[str, Any]:
+    return _run_aurelia_cli(["approvals", "details", "--packet-id", packet_id])
+
+
+def record_decision(packet_id: str, packet_hash: str, action: str) -> dict[str, Any]:
+    decision = {"approve": "approved", "reject": "rejected"}.get(action)
+    if decision is None:
+        raise ValueError(f"action {action!r} is not an approval decision")
+    repo = aurelia_repo_path()
+    python = aurelia_python_path()
+    code = r"""
+import json
+import sys
+from pathlib import Path
+repo = Path.cwd()
+tools = repo / 'tools'
+sys.path.insert(0, str(tools))
+import gmail_crm_paths
+import gmail_crm_store
+packet_id, packet_hash, decision = sys.argv[1], sys.argv[2], sys.argv[3]
+conn = gmail_crm_store.connect(gmail_crm_paths.STATE_DB_PATH)
+gmail_crm_store.init_db(conn)
+row = gmail_crm_store.record_approval(
+    conn,
+    packet_id=packet_id,
+    packet_hash=packet_hash,
+    decision=decision,
+    channel='telegram_button',
+    actor='operator',
+    decision_payload={'packet_id': packet_id, 'packet_hash': packet_hash, 'decision': decision, 'source': 'hermes_telegram_callback'},
+)
+print(json.dumps({'ok': True, 'mode': 'approval_decision', 'packet_id': packet_id, 'packet_hash': packet_hash, 'decision': row['decision'], 'writes_executed': False}, sort_keys=True, separators=(',', ':'), ensure_ascii=True, default=str))
+"""
+    proc = subprocess.run(
+        [str(python), "-c", code, packet_id, packet_hash, decision],
+        cwd=str(repo),
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=180,
+        check=False,
+    )
+    stdout = (proc.stdout or "").strip()
+    if proc.returncode != 0:
+        raise RuntimeError(f"Aurelia exact approval recording failed: {proc.stderr.strip() or stdout[:500]}")
+    data = json.loads(stdout) if stdout else {}
+    if not isinstance(data, dict) or data.get("writes_executed") is not False:
+        raise RuntimeError("Aurelia exact approval recording returned an invalid result")
+    return data
+
+
+def verify_packet_hash(packet_id: str, expected_hash: str) -> dict[str, Any]:
+    details = approval_details(packet_id)
+    packet = details.get("packet") if isinstance(details.get("packet"), dict) else {}
+    actual = str(packet.get("packet_hash") or "")
+    if actual != expected_hash:
+        raise RuntimeError(f"packet hash mismatch for {packet_id}: expected {expected_hash}, got {actual or '<missing>'}")
+    return details
+
+
+def compact_buttons(conn: sqlite3.Connection, buttons: list[dict[str, Any]]) -> tuple[list[list[Any]], ApprovalCallback]:
+    from telegram import InlineKeyboardButton
+
+    row: list[Any] = []
+    first_callback: ApprovalCallback | None = None
+    for button in buttons:
+        text = str(button.get("text") or "").strip() or "Action"
+        callback_data = str(button.get("callback_data") or "")
+        parsed = parse_callback_data(callback_data)
+        if parsed is None:
+            raise ValueError("button callback_data is not a Gmail CRM approval payload")
+        if first_callback is None:
+            first_callback = parsed
+        token = create_callback_token(conn, callback_data)
+        row.append(InlineKeyboardButton(text, callback_data=token))
+    if first_callback is None:
+        raise ValueError("approval summary has no buttons")
+    return [row], first_callback
+
+
+def _target_chat_from_config(target: str | None = None) -> tuple[str, str | None]:
+    from gateway.config import Platform, load_gateway_config
+    from tools.send_message_tool import _parse_target_ref
+
+    if target:
+        platform_name, _, ref = target.partition(":")
+        if platform_name.strip().lower() != "telegram":
+            raise ValueError("Gmail CRM approval delivery only supports Telegram targets")
+        if ref:
+            chat_id, thread_id, is_explicit = _parse_target_ref("telegram", ref)
+            if not is_explicit or not chat_id:
+                raise ValueError("Telegram target must be explicit, e.g. telegram:<chat_id> or telegram:<chat_id>:<thread_id>")
+            return str(chat_id), str(thread_id) if thread_id is not None else None
+
+    config = load_gateway_config()
+    home = config.get_home_channel(Platform.TELEGRAM)
+    if not home:
+        raise RuntimeError("No Telegram home channel configured; pass --target telegram:<chat_id>")
+    return str(home.chat_id), str(home.thread_id) if getattr(home, "thread_id", None) else None
+
+
+async def send_approval_summaries(target: str | None = None, *, dry_run: bool = False) -> dict[str, Any]:
+    from gateway.config import Platform, load_gateway_config
+    from telegram import Bot, InlineKeyboardMarkup
+    from telegram.constants import ParseMode
+
+    tick = run_propose_tick()
+    if tick.get("writes_executed") is not False:
+        raise RuntimeError("Aurelia propose tick reported writes_executed; refusing Telegram delivery")
+    summaries = tick.get("approval_summaries") or []
+    summary_source = "propose_tick"
+    if not summaries:
+        summaries = pending_approval_summaries()
+        summary_source = "pending_fallback"
+    if not isinstance(summaries, list):
+        raise RuntimeError("Aurelia tick did not return approval_summaries as a list")
+
+    config = load_gateway_config()
+    pconfig = config.platforms.get(Platform.TELEGRAM)
+    if not pconfig or not pconfig.enabled or not pconfig.token:
+        raise RuntimeError("Telegram is not configured/enabled in Hermes gateway config")
+    chat_id, thread_id = _target_chat_from_config(target)
+
+    sent: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    bot = Bot(token=pconfig.token)
+    conn = connect()
+    try:
+        for summary in summaries:
+            if not isinstance(summary, dict):
+                continue
+            buttons = summary.get("buttons") or []
+            if dry_run:
+                if not buttons:
+                    continue
+                parsed = parse_callback_data(str(buttons[0].get("callback_data") or ""))
+                if parsed is None:
+                    raise ValueError("button callback_data is not a Gmail CRM approval payload")
+                sent.append({"packet_id": parsed.packet_id, "packet_hash": parsed.packet_hash, "dry_run": True})
+                continue
+            keyboard_rows, parsed = compact_buttons(conn, buttons)
+            if delivered_card_exists(conn, parsed.packet_id, parsed.packet_hash):
+                skipped.append({"packet_id": parsed.packet_id, "packet_hash": parsed.packet_hash, "reason": "already_delivered"})
+                continue
+            text = str(summary.get("text") or "").strip()
+            if not text:
+                skipped.append({"packet_id": parsed.packet_id, "packet_hash": parsed.packet_hash, "reason": "empty_text"})
+                continue
+            if dry_run:
+                sent.append({"packet_id": parsed.packet_id, "packet_hash": parsed.packet_hash, "dry_run": True})
+                continue
+            kwargs: dict[str, Any] = {
+                "chat_id": int(chat_id),
+                "text": text,
+                "reply_markup": InlineKeyboardMarkup(keyboard_rows),
+                "parse_mode": None,
+            }
+            if thread_id is not None:
+                kwargs["message_thread_id"] = int(thread_id)
+            message = await bot.send_message(**kwargs)
+            bind_card_tokens(conn, parsed.packet_id, parsed.packet_hash, chat_id, str(message.message_id))
+            record_delivered_card(conn, parsed.packet_id, parsed.packet_hash, chat_id, str(message.message_id))
+            sent.append({"packet_id": parsed.packet_id, "packet_hash": parsed.packet_hash, "message_id": str(message.message_id)})
+    finally:
+        conn.close()
+
+    return {
+        "ok": True,
+        "mode": "gmail_crm_telegram_send_pending",
+        "cards_seen": len(summaries),
+        "summary_source": summary_source,
+        "sent": sent,
+        "skipped": skipped,
+        "writes_executed": False,
+    }
+
+
+async def handle_telegram_callback(query: Any, callback_data: str) -> dict[str, Any]:
+    conn = connect()
+    try:
+        chat_id = str(getattr(getattr(query, "message", None), "chat_id", "") or "")
+        message_id = str(getattr(getattr(query, "message", None), "message_id", "") or "")
+        callback = resolve_callback(conn, callback_data, chat_id=chat_id, message_id=message_id)
+        if callback is None:
+            await query.answer(text="Approval callback expired or unknown.")
+            return {"ok": False, "reason": "unknown_callback"}
+
+        try:
+            details = verify_packet_hash(callback.packet_id, callback.packet_hash)
+        except Exception as exc:
+            await query.answer(text="Packet hash check failed; no decision recorded.")
+            return {"ok": False, "reason": "packet_hash_mismatch", "error": str(exc)}
+
+        user_display = getattr(getattr(query, "from_user", None), "first_name", None) or "User"
+
+        if callback.action in DECISION_FLAGS:
+            if not claim_card_tokens(conn, callback_data, callback.packet_id, callback.packet_hash):
+                await query.answer(text="This approval has already been resolved.")
+                return {"ok": False, "reason": "already_resolved"}
+            try:
+                result = record_decision(callback.packet_id, callback.packet_hash, callback.action)
+            except Exception:
+                release_card_tokens(conn, callback.packet_id, callback.packet_hash)
+                raise
+            decision = str(result.get("decision") or callback.action)
+            label = "✅ Approved" if decision == "approved" else "❌ Rejected"
+            await query.answer(text=f"{label}: {callback.packet_id}")
+            try:
+                await query.edit_message_text(text=f"{label} by {user_display}\n\nPacket: {callback.packet_id}", reply_markup=None)
+            except Exception:
+                pass
+            mark_card_resolved(conn, callback.packet_id, callback.packet_hash, chat_id=chat_id, message_id=message_id)
+            return {"ok": True, "action": callback.action, "packet_id": callback.packet_id, "result": result}
+
+        if callback.action == "details":
+            packet = details.get("packet") if isinstance(details.get("packet"), dict) else {}
+            subject = ""
+            preview = packet.get("payload_preview") if isinstance(packet.get("payload_preview"), dict) else {}
+            subject = str(preview.get("subject") or packet.get("subject") or "")
+            await query.answer(text="Details opened.")
+            detail_text = f"Details for {callback.packet_id}\nHash: {callback.packet_hash}"
+            if subject:
+                detail_text += f"\nSubject: {subject}"
+            try:
+                await query.message.reply_text(detail_text[:3900])
+            except Exception:
+                pass
+            return {"ok": True, "action": "details", "packet_id": callback.packet_id}
+
+        if callback.action == "edit":
+            await query.answer(text="Edit requested; no approval recorded. Buttons remain active.")
+            try:
+                await query.message.reply_text(
+                    f"✏️ Edit requested by {user_display}\n\nPacket: {callback.packet_id}\nNo approval recorded. Use Approve/Reject after the packet is corrected."
+                )
+            except Exception:
+                pass
+            return {"ok": True, "action": "edit", "packet_id": callback.packet_id}
+
+        await query.answer(text="Unsupported approval action.")
+        return {"ok": False, "reason": "unsupported_action"}
+    finally:
+        conn.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Send Aurelia Gmail CRM approval cards via Hermes Telegram")
+    sub = parser.add_subparsers(dest="command", required=True)
+    send = sub.add_parser("send-pending", help="Run Aurelia propose tick and deliver approval_summaries to Telegram")
+    send.add_argument("--target", help="telegram:<chat_id> or telegram:<chat_id>:<thread_id>; defaults to Telegram home channel")
+    send.add_argument("--dry-run", action="store_true", help="Build callback tokens but do not send Telegram messages")
+    args = parser.parse_args(argv)
+
+    if args.command == "send-pending":
+        result = asyncio.run(send_approval_summaries(args.target, dry_run=args.dry_run))
+        print(json.dumps(result, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str))
+        return 0 if result.get("ok") else 1
+    raise ValueError(args.command)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
