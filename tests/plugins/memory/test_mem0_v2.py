@@ -44,6 +44,7 @@ class TestMem0FiltersV2:
         provider.initialize("test-session")
         provider._user_id = "u123"
         provider._agent_id = "hermes"
+        provider._auto_sync = True
         monkeypatch.setattr(provider, "_get_client", lambda: client)
         return provider
 
@@ -91,6 +92,36 @@ class TestMem0FiltersV2:
         call = client.captured_add[0]
         assert call["user_id"] == "u123"
         assert call["agent_id"] == "hermes"
+
+    def test_sync_turn_skips_when_auto_sync_disabled(self, monkeypatch):
+        client = FakeClientV2()
+        provider = self._make_provider(monkeypatch, client)
+        provider._auto_sync = False
+
+        provider.sync_turn("user said this", "assistant replied", session_id="s1")
+
+        assert provider._sync_thread is None
+        assert client.captured_add == []
+
+    def test_auto_sync_config_loaded_from_mem0_json(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("MEM0_API_KEY", "test-key")
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        (tmp_path / "mem0.json").write_text('{"auto_sync": "false"}', encoding="utf-8")
+
+        provider = Mem0MemoryProvider()
+        provider.initialize("test-session")
+
+        assert provider._auto_sync is False
+
+    def test_auto_sync_config_loaded_from_env(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("MEM0_API_KEY", "test-key")
+        monkeypatch.setenv("MEM0_AUTO_SYNC", "false")
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+        provider = Mem0MemoryProvider()
+        provider.initialize("test-session")
+
+        assert provider._auto_sync is False
 
     def test_conclude_uses_write_filters(self, monkeypatch):
         client = FakeClientV2()

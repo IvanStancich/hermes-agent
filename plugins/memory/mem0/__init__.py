@@ -9,6 +9,7 @@ Config via environment variables:
   MEM0_API_KEY       — Mem0 Platform API key (required)
   MEM0_USER_ID       — User identifier (default: hermes-user)
   MEM0_AGENT_ID      — Agent identifier (default: hermes)
+  MEM0_AUTO_SYNC     — Send completed turns for server-side extraction (default: true)
 
 Or via $HERMES_HOME/mem0.json.
 """
@@ -36,6 +37,21 @@ _BREAKER_COOLDOWN_SECS = 120
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
+def _as_bool(value: Any, default: bool = False) -> bool:
+    """Parse permissive env/file boolean values."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    normalized = str(value).strip().lower()
+    if normalized in {"1", "true", "yes", "y", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "n", "off"}:
+        return False
+    return default
+
 
 def _load_config() -> dict:
     """Load config from env vars, with $HERMES_HOME/mem0.json overrides.
@@ -50,6 +66,7 @@ def _load_config() -> dict:
         "api_key": os.environ.get("MEM0_API_KEY", ""),
         "user_id": os.environ.get("MEM0_USER_ID", "hermes-user"),
         "agent_id": os.environ.get("MEM0_AGENT_ID", "hermes"),
+        "auto_sync": os.environ.get("MEM0_AUTO_SYNC", "true"),
         "rerank": True,
         "keyword_search": False,
     }
@@ -126,6 +143,7 @@ class Mem0MemoryProvider(MemoryProvider):
         self._api_key = ""
         self._user_id = "hermes-user"
         self._agent_id = "hermes"
+        self._auto_sync = True
         self._rerank = True
         self._prefetch_result = ""
         self._prefetch_lock = threading.Lock()
@@ -162,6 +180,7 @@ class Mem0MemoryProvider(MemoryProvider):
             {"key": "api_key", "description": "Mem0 Platform API key", "secret": True, "required": True, "env_var": "MEM0_API_KEY", "url": "https://app.mem0.ai"},
             {"key": "user_id", "description": "User identifier", "default": "hermes-user"},
             {"key": "agent_id", "description": "Agent identifier", "default": "hermes"},
+            {"key": "auto_sync", "description": "Automatically send completed turns to Mem0 for server-side extraction", "default": "true", "choices": ["true", "false"]},
             {"key": "rerank", "description": "Enable reranking for recall", "default": "true", "choices": ["true", "false"]},
         ]
 
@@ -207,7 +226,8 @@ class Mem0MemoryProvider(MemoryProvider):
         # fall back to config/env default for CLI (single-user) sessions.
         self._user_id = kwargs.get("user_id") or self._config.get("user_id", "hermes-user")
         self._agent_id = self._config.get("agent_id", "hermes")
-        self._rerank = self._config.get("rerank", True)
+        self._auto_sync = _as_bool(self._config.get("auto_sync"), True)
+        self._rerank = _as_bool(self._config.get("rerank"), True)
 
     def _read_filters(self) -> Dict[str, Any]:
         """Filters for search/get_all — scoped to user only for cross-session recall."""
@@ -271,6 +291,8 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "") -> None:
         """Send the turn to Mem0 for server-side fact extraction (non-blocking)."""
+        if not self._auto_sync:
+            return
         if self._is_breaker_open():
             return
 
