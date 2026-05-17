@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
 
 from gateway import gmail_crm_approvals as approvals
 
@@ -69,6 +73,23 @@ def test_direct_json_callback_is_supported_for_backwards_compatibility(tmp_path,
     assert resolved.action == "details"
     assert resolved.packet_id == "ap-t1-draft_reply-b55f55f0"
     assert resolved.packet_hash == "a" * 64
+
+
+def test_run_propose_tick_returns_safe_empty_summaries_on_read_side_failure(monkeypatch):
+    def fail_tick(*args, **kwargs):
+        raise approvals.AureliaCliError(
+            "Gmail message disappeared",
+            {"ok": False, "writes_executed": False, "approval_summaries": [{"text": "partial"}]},
+        )
+
+    monkeypatch.setattr(approvals, "_run_aurelia_cli", fail_tick)
+
+    result = approvals.run_propose_tick()
+
+    assert result["ok"] is False
+    assert result["writes_executed"] is False
+    assert result["approval_summaries"] == []
+    assert result["propose_error"]["approval_summaries"] == [{"text": "partial"}]
 
 
 def test_delivered_card_idempotency_uses_packet_id_and_hash(tmp_path, monkeypatch):
@@ -192,3 +213,101 @@ def test_record_decision_uses_exact_packet_hash_api(monkeypatch):
     assert result["decision"] == "approved"
     assert "tools/gmail_crm_orchestrator.py" not in calls[0]
     assert calls[0][-3:] == ["ap-t1-draft_reply-b55f55f0", "a" * 64, "approved"]
+
+
+@pytest.mark.asyncio
+async def test_send_approval_summaries_skips_delivered_before_token_creation(tmp_path, monkeypatch):
+    from gateway.config import Platform
+
+    monkeypatch.setattr(approvals, "callback_db_path", lambda: tmp_path / "callbacks.sqlite3")
+    conn = approvals.connect()
+    approvals.record_delivered_card(conn, "ap-t1-draft_reply-b55f55f0", "a" * 64, "8437813605", "99")
+    conn.close()
+
+    monkeypatch.setattr(
+        approvals,
+        "run_propose_tick",
+        lambda: {
+            "writes_executed": False,
+            "approval_summaries": [
+                {
+                    "text": "Approval card",
+                    "buttons": [{"text": "Approve", "callback_data": callback_payload()}],
+                }
+            ],
+        },
+    )
+    monkeypatch.setattr(approvals, "_target_chat_from_config", lambda target=None: ("8437813605", None))
+    monkeypatch.setattr(
+        "gateway.config.load_gateway_config",
+        lambda: SimpleNamespace(platforms={Platform.TELEGRAM: SimpleNamespace(enabled=True, token="123:ABC")}),
+    )
+
+    def fail_compact(*args, **kwargs):
+        raise AssertionError("compact_buttons should not create tokens for already delivered cards")
+
+    monkeypatch.setattr(approvals, "compact_buttons", fail_compact)
+
+    result = await approvals.send_approval_summaries(target="telegram:8437813605")
+
+    assert result["sent"] == []
+    assert result["skipped"] == [
+        {"packet_id": "ap-t1-draft_reply-b55f55f0", "packet_hash": "a" * 64, "reason": "already_delivered"}
+    ]
+    conn = approvals.connect()
+    assert conn.execute("SELECT COUNT(*) FROM callback_tokens").fetchone()[0] == 0
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_decision_callback_replies_hide_packet_id(tmp_path, monkeypatch):
+    monkeypatch.setattr(approvals, "callback_db_path", lambda: tmp_path / "callbacks.sqlite3")
+    conn = approvals.connect()
+    token = approvals.create_callback_token(conn, callback_payload(action="approve"))
+    conn.close()
+
+    query = SimpleNamespace(
+        message=SimpleNamespace(chat_id="8437813605", message_id="42"),
+        from_user=SimpleNamespace(first_name="Ivan"),
+        answer=AsyncMock(),
+        edit_message_text=AsyncMock(),
+    )
+    monkeypatch.setattr(approvals, "verify_packet_hash", lambda packet_id, packet_hash: {"packet": {}})
+    monkeypatch.setattr(
+        approvals,
+        "record_decision",
+        lambda packet_id, packet_hash, action: {"decision": "approved", "writes_executed": False},
+    )
+
+    await approvals.handle_telegram_callback(query, token)
+
+    answer_text = query.answer.call_args.kwargs["text"]
+    edit_text = query.edit_message_text.call_args.kwargs["text"]
+    assert "Packet" not in answer_text
+    assert "ap-t1" not in answer_text
+    assert "Packet" not in edit_text
+    assert "ap-t1" not in edit_text
+    assert "Recorded locally" in edit_text
+
+
+@pytest.mark.asyncio
+async def test_edit_callback_reply_hides_packet_id(tmp_path, monkeypatch):
+    monkeypatch.setattr(approvals, "callback_db_path", lambda: tmp_path / "callbacks.sqlite3")
+    conn = approvals.connect()
+    token = approvals.create_callback_token(conn, callback_payload(action="edit"))
+    conn.close()
+
+    message = SimpleNamespace(chat_id="8437813605", message_id="42", reply_text=AsyncMock())
+    query = SimpleNamespace(
+        message=message,
+        from_user=SimpleNamespace(first_name="Ivan"),
+        answer=AsyncMock(),
+    )
+    monkeypatch.setattr(approvals, "verify_packet_hash", lambda packet_id, packet_hash: {"packet": {}})
+
+    await approvals.handle_telegram_callback(query, token)
+
+    reply_text = message.reply_text.call_args.args[0]
+    assert "Packet" not in reply_text
+    assert "ap-t1" not in reply_text
+    assert "No approval recorded" in reply_text

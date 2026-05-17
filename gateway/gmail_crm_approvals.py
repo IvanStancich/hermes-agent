@@ -277,6 +277,12 @@ def record_delivered_card(conn: sqlite3.Connection, packet_id: str, packet_hash:
     conn.commit()
 
 
+class AureliaCliError(RuntimeError):
+    def __init__(self, message: str, data: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.data = data or {}
+
+
 def _run_aurelia_cli(args: list[str], *, timeout: int = 180) -> dict[str, Any]:
     repo = aurelia_repo_path()
     python = aurelia_python_path()
@@ -298,14 +304,32 @@ def _run_aurelia_cli(args: list[str], *, timeout: int = 180) -> dict[str, Any]:
         raise RuntimeError(f"Aurelia CLI returned non-JSON output (exit {proc.returncode}): {stdout[:500]}") from exc
     if proc.returncode != 0:
         reason = data.get("reason") if isinstance(data, dict) else None
-        raise RuntimeError(f"Aurelia CLI failed: {' '.join(args)} exit={proc.returncode} reason={reason or stderr or stdout[:500]}")
+        raise AureliaCliError(
+            f"Aurelia CLI failed: {' '.join(args)} exit={proc.returncode} reason={reason or stderr or stdout[:500]}",
+            data if isinstance(data, dict) else {},
+        )
     if not isinstance(data, dict):
         raise RuntimeError("Aurelia CLI returned JSON that is not an object")
     return data
 
 
 def run_propose_tick() -> dict[str, Any]:
-    return _run_aurelia_cli(["tick", "--mode", "propose"], timeout=300)
+    try:
+        return _run_aurelia_cli(["tick", "--mode", "propose"], timeout=300)
+    except AureliaCliError as exc:
+        # A propose tick can fail on read-side Gmail churn (for example, a message
+        # disappearing between sync and fetch). If Aurelia still guarantees no
+        # writes executed, do not block manual Telegram review of already-pending
+        # local packets; drop any partial summaries and let the pending fallback
+        # render stable cards from SQLite instead.
+        if exc.data.get("writes_executed") is False:
+            return {
+                "ok": False,
+                "writes_executed": False,
+                "approval_summaries": [],
+                "propose_error": exc.data,
+            }
+        raise
 
 
 def pending_approval_summaries() -> list[dict[str, Any]]:
@@ -643,7 +667,7 @@ async def send_approval_summaries(target: str | None = None, *, dry_run: bool = 
     summary_source = "propose_tick"
     if not summaries:
         summaries = pending_approval_summaries()
-        summary_source = "pending_fallback"
+        summary_source = "pending_fallback_after_propose_error" if tick.get("propose_error") else "pending_fallback"
     if not isinstance(summaries, list):
         raise RuntimeError("Aurelia tick did not return approval_summaries as a list")
 
@@ -662,15 +686,12 @@ async def send_approval_summaries(target: str | None = None, *, dry_run: bool = 
             if not isinstance(summary, dict):
                 continue
             buttons = summary.get("buttons") or []
-            if dry_run:
-                if not buttons:
-                    continue
-                parsed = parse_callback_data(str(buttons[0].get("callback_data") or ""))
-                if parsed is None:
-                    raise ValueError("button callback_data is not a Gmail CRM approval payload")
-                sent.append({"packet_id": parsed.packet_id, "packet_hash": parsed.packet_hash, "dry_run": True})
+            if not buttons:
+                skipped.append({"reason": "no_buttons"})
                 continue
-            keyboard_rows, parsed = compact_buttons(conn, buttons)
+            parsed = parse_callback_data(str(buttons[0].get("callback_data") or ""))
+            if parsed is None:
+                raise ValueError("button callback_data is not a Gmail CRM approval payload")
             if delivered_card_exists(conn, parsed.packet_id, parsed.packet_hash):
                 skipped.append({"packet_id": parsed.packet_id, "packet_hash": parsed.packet_hash, "reason": "already_delivered"})
                 continue
@@ -681,11 +702,15 @@ async def send_approval_summaries(target: str | None = None, *, dry_run: bool = 
             if dry_run:
                 sent.append({"packet_id": parsed.packet_id, "packet_hash": parsed.packet_hash, "dry_run": True})
                 continue
+            keyboard_rows, parsed = compact_buttons(conn, buttons)
             kwargs: dict[str, Any] = {
                 "chat_id": int(chat_id),
                 "text": text,
                 "reply_markup": InlineKeyboardMarkup(keyboard_rows),
                 "parse_mode": None,
+                "read_timeout": 60,
+                "write_timeout": 60,
+                "connect_timeout": 20,
             }
             if thread_id is not None:
                 kwargs["message_thread_id"] = int(thread_id)
@@ -736,9 +761,12 @@ async def handle_telegram_callback(query: Any, callback_data: str) -> dict[str, 
                 raise
             decision = str(result.get("decision") or callback.action)
             label = "✅ Approved" if decision == "approved" else "❌ Rejected"
-            await query.answer(text=f"{label}: {callback.packet_id}")
+            await query.answer(text=label)
             try:
-                await query.edit_message_text(text=f"{label} by {user_display}\n\nPacket: {callback.packet_id}", reply_markup=None)
+                await query.edit_message_text(
+                    text=f"{label} by {user_display}\n\nRecorded locally. No Gmail, Twenty, or vault action executed.",
+                    reply_markup=None,
+                )
             except Exception:
                 pass
             mark_card_resolved(conn, callback.packet_id, callback.packet_hash, chat_id=chat_id, message_id=message_id)
@@ -763,7 +791,7 @@ async def handle_telegram_callback(query: Any, callback_data: str) -> dict[str, 
             await query.answer(text="Edit requested; no approval recorded. Buttons remain active.")
             try:
                 await query.message.reply_text(
-                    f"✏️ Edit requested by {user_display}\n\nPacket: {callback.packet_id}\nNo approval recorded. Use Approve/Reject after the packet is corrected."
+                    f"✏️ Edit requested by {user_display}\n\nNo approval recorded. Buttons remain active until the packet is corrected, then use Approve/Reject."
                 )
             except Exception:
                 pass
